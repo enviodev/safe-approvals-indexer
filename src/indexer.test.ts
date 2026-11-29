@@ -1,17 +1,22 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { createTestIndexer } from "envio";
-import { encodeFunctionData, encodePacked, getAddress, parseAbi, type Hex } from "viem";
+import { encodeFunctionData, encodePacked, parseAbi, type Hex } from "viem";
 import { decodeApprovalCalls } from "./calldata.js";
 import { FAKE_HISTORY, FAKE_READER } from "./effects.js";
 import { SAFES } from "./safes.js";
 
-const SAFE = SAFES[0];
-const SPENDER = "0x1111111254EEB25477B68fb85Ed929f73A960582";
-const OTHER_SPENDER = "0xDef1C0ded9bec7F1a1670819833240f027b25EfF";
-const RECIPIENT = "0x00000000000000000000000000000000000000AA";
-const EXECUTOR = getAddress("0x00000000000000000000000000000000000000bb");
-const UNLISTED_SAFE = getAddress("0x00000000000000000000000000000000000000cc");
-const MULTISEND = "0x38869bf66a61cF6bDB996A6aE40D5853Fd43B526";
+// Use the seed list in src/safes.ts, not whatever API a local .env points at.
+process.env.ENVIO_SAFES_API_URL = "";
+
+// The indexer reports every address in lowercase (address_format in config.yaml).
+const SAFE = SAFES[0].toLowerCase() as Hex;
+const IDLE_SAFE = SAFES[1].toLowerCase() as Hex;
+const SPENDER = "0x1111111254eeb25477b68fb85ed929f73a960582";
+const OTHER_SPENDER = "0xdef1c0ded9bec7f1a1670819833240f027b25eff";
+const RECIPIENT = "0x00000000000000000000000000000000000000aa";
+const EXECUTOR = "0x00000000000000000000000000000000000000bb";
+const UNLISTED_SAFE = "0x00000000000000000000000000000000000000cc";
+const MULTISEND = "0x38869bf66a61cf6bdb996a6ae40d5853fd43b526";
 const ZERO = "0x0000000000000000000000000000000000000000";
 // Simulated blocks must be at or after start_block in config.yaml.
 const B = 27_000_000;
@@ -40,20 +45,19 @@ const multiSend = (calls: { to: Hex; data: Hex }[]) =>
 // A fake chain: allowance per "token-spender", and a log of every RPC read.
 let onChain: Record<string, bigint | null>;
 let reads: string[];
-// What HyperSync would return as a Safe's past approvals.
-let history: { token: string; spender: string; lastEventAmount: bigint }[];
+// What HyperSync would return as each Safe's past approvals.
+let history: Record<string, { token: string; spender: string; lastEventAmount: bigint }[]>;
 // The effect cache is module-level and outlives a test, so every test uses
 // its own token address.
 let tokenSeq = 0;
-// Checksummed, as the indexer reports addresses.
-const nextToken = () => getAddress(`0x${(++tokenSeq).toString(16).padStart(40, "c")}`);
+const nextToken = () => `0x${(++tokenSeq).toString(16).padStart(40, "c")}` as Hex;
 
 beforeEach(() => {
   onChain = {};
   reads = [];
-  history = [];
-  (globalThis as Record<symbol, unknown>)[FAKE_HISTORY] = async () => history;
-  (globalThis as Record<symbol, unknown>)[FAKE_READER] = async (q: { token: string; spender: string; blockNumber: number }) => {
+  history = {};
+  (globalThis as Record<symbol, unknown>)[FAKE_HISTORY] = async (_chainId: number, q: { owner: string }) => history[q.owner] ?? [];
+  (globalThis as Record<symbol, unknown>)[FAKE_READER] = async (_chainId: number, q: { token: string; spender: string; blockNumber: number }) => {
     reads.push(`${q.spender}@${q.blockNumber}`);
     const amount = onChain[`${q.token}-${q.spender}`];
     return amount === undefined ? 0n : amount;
@@ -65,14 +69,14 @@ const approval = (token: Hex, spender: Hex, value: bigint, block: number) => ({
   event: "Approval" as const,
   srcAddress: token,
   params: { owner: SAFE, spender, value },
-  block: { number: B + block },
+  block: { number: B + block, hash: `0x${(B + block).toString(16).padStart(64, "0")}` as Hex },
 });
 const transferOut = (token: Hex, value: bigint, block: number) => ({
   contract: "TrackedSafe" as const,
   event: "Transfer" as const,
   srcAddress: token,
   params: { from: SAFE, to: RECIPIENT, value },
-  block: { number: B + block },
+  block: { number: B + block, hash: `0x${(B + block).toString(16).padStart(64, "0")}` as Hex },
 });
 
 let txSeq = 0;
@@ -86,7 +90,7 @@ const execution = (
   event,
   srcAddress: safe,
   params: { txHash: `0x${"00".repeat(32)}` as Hex, payment: 0n },
-  block: { number: B + block, timestamp: 1_700_000_000 + block },
+  block: { number: B + block, timestamp: 1_700_000_000 + block, hash: `0x${(B + block).toString(16).padStart(64, "0")}` as Hex },
   transaction: { hash: `0x${(++txSeq).toString(16).padStart(64, "0")}` as Hex, from: EXECUTOR, to: safe, input },
 });
 // A Safe is registered at its first execution, so each scenario starts with one.
@@ -207,7 +211,7 @@ describe("Safe transactions", () => {
           simulate: [
             {
               transaction: { hash: `0x${"ab".repeat(32)}`, from: EXECUTOR, to: SAFE, input: exec(token, approve(SPENDER, 9n)), status: 0 },
-              block: { number: B + 22, timestamp: 1_700_000_022 },
+              block: { number: B + 22, timestamp: 1_700_000_022, hash: `0x${"22".repeat(32)}` },
             },
           ],
         },
@@ -229,27 +233,57 @@ describe("Safe transactions", () => {
 });
 
 describe("registration", () => {
-  it("registers a listed Safe at its first execution, on either Safe version", async () => {
+  it("registers every listed Safe when any Safe on the chain executes", async () => {
     const indexer = createTestIndexer();
-    await indexer.process({ chains: { 1: { simulate: [execution("0x", 30, "ExecutionSuccessV141")] } } });
-    expect(indexer.chains[1].TrackedSafe.addresses).toContain(SAFE);
+    // The executing Safe is not on the list. It is only the heartbeat.
+    await indexer.process({ chains: { 1: { simulate: [execution("0x", 30, "ExecutionSuccessV141", UNLISTED_SAFE)] } } });
+
+    expect(indexer.chains[1].TrackedSafe.addresses).toHaveLength(SAFES.length);
+    expect(indexer.chains[1].TrackedSafe.addresses).toContain(IDLE_SAFE);
+    expect(indexer.chains[1].TrackedSafe.addresses).not.toContain(UNLISTED_SAFE);
+    expect(await indexer.SafeTransaction.getAll()).toEqual([]);
   });
 
-  it("does not track a Safe that is not on the list", async () => {
+  it("snapshots a Safe that never executes itself", async () => {
     const indexer = createTestIndexer();
-    await indexer.process({ chains: { 1: { simulate: [firstExecution(), execution("0x", 31, "ExecutionSuccess", UNLISTED_SAFE)] } } });
-    expect(indexer.chains[1].TrackedSafe.addresses).toEqual([SAFE]);
-    expect((await indexer.SafeTransaction.getAll()).map((tx) => tx.safe_id)).toEqual([SAFE]);
+    const token = nextToken();
+    history[IDLE_SAFE] = [{ token, spender: SPENDER, lastEventAmount: 500n }];
+    onChain[`${token}-${SPENDER}`] = 120n;
+
+    await indexer.process({ chains: { 1: { simulate: [execution("0x", 31, "ExecutionSuccess", UNLISTED_SAFE)] } } });
+
+    expect(await indexer.Safe.getOrThrow(IDLE_SAFE)).toMatchObject({ snapshotBlock: B + 31, snapshotPairCount: 1, transactionCount: 0 });
+    expect(await indexer.Allowance.getOrThrow(`${IDLE_SAFE}-${token}-${SPENDER}`)).toMatchObject({
+      amount: 120n,
+      lastApprovalEventAmount: 500n,
+    });
+  });
+});
+
+describe("failed reads", () => {
+  it("keeps the old amount and flags the row when the token gives no answer", async () => {
+    const indexer = createTestIndexer();
+    const token = nextToken();
+    onChain[`${token}-${SPENDER}`] = null;
+    await indexer.process({
+      chains: { 1: { simulate: [firstExecution(), approval(token, SPENDER, 1000n, 50), transferOut(token, 400n, 51)] } },
+    });
+    expect(await indexer.Allowance.getOrThrow(`${SAFE}-${token}-${SPENDER}`)).toMatchObject({ amount: 1000n, lastReadFailed: true });
+
+    // Not cached: the next transfer reads again and recovers.
+    onChain[`${token}-${SPENDER}`] = 600n;
+    await indexer.process({ chains: { 1: { simulate: [transferOut(token, 1n, 52)] } } });
+    expect(await indexer.Allowance.getOrThrow(`${SAFE}-${token}-${SPENDER}`)).toMatchObject({ amount: 600n, lastReadFailed: false });
   });
 });
 
 describe("history backfill", () => {
-  it("snapshots a Safe's past approvals at its first execution, one read per pair", async () => {
+  it("snapshots a Safe's past approvals once, one read per pair", async () => {
     const indexer = createTestIndexer();
     const token = nextToken();
     // Approved long before the indexer's start block. 400 of the 1000 has
     // since been spent, and the second approval was used up entirely.
-    history = [
+    history[SAFE] = [
       { token, spender: SPENDER, lastEventAmount: 1000n },
       { token, spender: OTHER_SPENDER, lastEventAmount: 50n },
     ];
@@ -277,7 +311,7 @@ describe("history backfill", () => {
   it("keeps a backfilled allowance current afterwards", async () => {
     const indexer = createTestIndexer();
     const token = nextToken();
-    history = [{ token, spender: SPENDER, lastEventAmount: 1000n }];
+    history[SAFE] = [{ token, spender: SPENDER, lastEventAmount: 1000n }];
     onChain[`${token}-${SPENDER}`] = 600n;
     await indexer.process({ chains: { 1: { simulate: [execution("0x", 42)] } } });
 

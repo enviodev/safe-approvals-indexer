@@ -31,14 +31,15 @@ Three reads in total, and the events-only figure ends 1,000 too high.
 
 ### What a run finds
 
-From a local run on 29 Nov 2026, partway through a sync, with 65 Safes registered:
+From a local run on 29 Nov 2026 over the 101 Safes on the list, synced to the head:
 
 | | Count |
 | --- | --- |
-| Past approval pairs found by the HyperSync backfill | 1,864 |
-| Allowances tracked | 1,891 |
-| Allowances where the last `Approval` event overstates the chain | 810 (43%) |
-| `allowance()` reads made | 2,588 |
+| Past approval pairs found by the HyperSync backfill | 3,908 |
+| Allowances tracked | 3,958 |
+| Allowances where the last `Approval` event overstates the chain | 1,533 (39%) |
+| `allowance()` reads made | 5,220 |
+| Time to sync three days of blocks on a free public RPC | about 5 minutes |
 
 ## The approach
 
@@ -57,11 +58,12 @@ flowchart LR
 
 | Signal | What the handler does | RPC cost |
 | --- | --- | --- |
-| A tracked Safe executes (`ExecutionSuccess` / `ExecutionFailure`) | Decodes `execTransaction` and MultiSend calldata for approve, increaseAllowance and decreaseAllowance, and confirms each on chain | One read per approval call, otherwise none |
+| Any Safe on the chain executes (`ExecutionSuccess` / `ExecutionFailure`, wildcard) | The heartbeat: registers and snapshots any Safe on the list that is new | See the last row |
+| A tracked Safe executes | Decodes `execTransaction` and MultiSend calldata for approve, increaseAllowance and decreaseAllowance, and confirms each on chain | One read per approval call, otherwise none |
 | `Approval` with a tracked Safe as owner (wildcard, any token) | Sets the amount straight from the log | None |
 | `Transfer` out of a tracked Safe (wildcard, any token) | Re-reads only the allowances still **open** for that Safe and token | One read per open allowance, usually zero |
 | A transaction to a seed Safe reverts (`indexer.onTransaction`, `status: [0]`) | Records the attempt and any approvals in its calldata. A revert emits no event, so nothing else can see it | None |
-| A Safe is seen for the first time | One HyperSync query for its whole approval history, then one read per pair found | One read per past pair, once |
+| A Safe is newly on the list | One HyperSync query for its whole approval history, then one read per pair found | One read per past pair, once |
 
 ### When a transfer costs nothing
 
@@ -82,20 +84,21 @@ All filtering on the Safe addresses happens server side in HyperSync. The indexe
 
 The set of Safes is not in `config.yaml`. It comes from an external API (`ENVIO_SAFES_API_URL`, a JSON array of addresses) and can grow while the indexer runs, with no restart:
 
-1. Every Safe on the chain emits `ExecutionSuccess` or `ExecutionFailure` when it executes. A wildcard `indexer.contractRegister` runs on all of them (about 5,000 a day on mainnet) and asks `src/registry.ts` whether the emitting Safe is on the list. The list is cached and re-fetched every 15 seconds.
-2. A listed Safe is registered with `context.chain.TrackedSafe.add(address)`.
+1. Some Safe on the chain executes every few seconds (about 5,000 a day on mainnet), and each one emits `ExecutionSuccess` or `ExecutionFailure`. A wildcard handler on those events is the heartbeat.
+2. On every beat, `indexer.contractRegister` registers any Safe on the list that is not registered yet, with `context.chain.TrackedSafe.add(address)`. The list comes from `src/registry.ts`, which re-fetches it every 15 seconds.
 3. The `Approval` and `Transfer` filters are written against `chain.TrackedSafe.addresses`, so they follow the registered set.
+4. The same beat snapshots the new Safe's approval history (next section).
 
-So a Safe added to the API is tracked from its next execution, including everything else in that block. Its past approvals are then backfilled (next section), and from there it behaves like every other tracked Safe.
+A Safe does not need to be active to be picked up: in a live test, a Safe added to the API had its full snapshot 25 seconds later without executing anything.
 
 ### History backfill from HyperSync
 
-The first time a Safe is seen, `snapshotApprovals` brings in everything it approved before that block:
+As soon as a Safe is registered, `snapshotApprovals` brings in everything it approved before that block:
 
 1. One HyperSync query (`getApprovalHistory` effect) for every `Approval` log with the Safe as owner, from genesis. That returns every token and spender it has ever approved. No RPC.
 2. One `allowance()` read per pair, at that block, folded into a few multicalls.
 
-From there the handlers keep the amounts current, so the Safe's historical transfers are never replayed. This also means `start_block` does not limit what you know about a Safe: its full approval history arrives at its first execution, wherever the indexer started. The config starts about three days back for that reason, so a first sync takes minutes.
+From there the handlers keep the amounts current, so the Safe's historical transfers are never replayed. This also means `start_block` does not limit what you know about a Safe: its full approval history arrives as soon as it is registered, wherever the indexer started. The config starts about three days back for that reason, so a first sync takes minutes.
 
 `pnpm safes-api` runs a local stand-in for the API, seeded with the 100 Safes in `src/safes.ts`:
 
@@ -106,8 +109,17 @@ curl -X POST localhost:4010/safes -H 'content-type: application/json' \
 
 Two consequences to know about:
 
-- **Tracking starts at the next execution, not the moment you add it.** The list is checked as blocks are fetched, and the indexer fetches ahead of what it has processed.
-- **Not replayable.** What gets registered depends on what the API said at the time. A re-sync registers every listed Safe from its first execution in the range, which is more complete than the original run, not identical to it.
+- **During a long backfill, a newly added Safe waits for the fetch frontier.** The list is checked as blocks are fetched, and the indexer fetches ahead of what it has processed. At the head this is a block or two.
+- **Not replayable.** What gets registered when depends on what the API said at the time. A re-sync registers every listed Safe from the first block, which is more complete than the original run, not identical to it.
+
+### Reorgs and failed reads
+
+- Allowance reads are cached by block number **and block hash**. A block replaced by a reorg is a cache miss and is read again.
+- A read that gets no usable answer from the token is not cached. The row keeps its last amount and is marked `lastReadFailed: true` until a later read succeeds.
+
+### More chains
+
+Nothing is specific to mainnet. Add the chain to `config.yaml` and set `ENVIO_RPC_URL_<chainId>` to an archive RPC for it. HyperSync is reached at `https://<chainId>.hypersync.xyz`, or `ENVIO_HYPERSYNC_URL_<chainId>`. The Safe list applies to every chain.
 
 ### Calldata and `onTransaction`
 
@@ -125,7 +137,7 @@ schema.graphql                  Safe, Allowance, SafeToken, SafeTransaction, App
 src/safes.ts                    seed list of 100 Safe addresses
 src/registry.ts                 the Safe list, fetched from the API and cached
 scripts/safes-api.mjs           local stand-in for that API
-src/effects.ts                  getAllowance (RPC) and getApprovalHistory (HyperSync) effects
+src/effects.ts                  getAllowance (RPC), getApprovalHistory (HyperSync), getSafeList
 src/calldata.ts                 execTransaction / MultiSend decoding
 src/handlers/SafeApprovals.ts   registration and the handlers
 src/indexer.test.ts             tests with simulated events, transactions and a fake RPC
@@ -144,6 +156,8 @@ pnpm test
 ```
 
 `ENVIO_RPC_URL` must be an archive node that supports `eth_call`. It is only used for allowance reads; events and transactions come from HyperSync.
+
+All addresses are stored and returned in lowercase, so query with lowercase addresses.
 
 ## Queries
 
@@ -183,4 +197,7 @@ Safe transactions that made approvals:
 - **A spend with no `Transfer` out of the Safe is missed** until the next signal. Standard tokens always emit one. A token that moves balances silently would need a periodic `onBlock` sweep of open allowances.
 - **Reverted transactions are recorded for the seed list only.** Transaction filters are static in `envio@3.19.0` and cannot follow Safes added later.
 - **Permit2 and similar routers** hold one token allowance and keep their own per-spender allowances internally. Those live in Permit2's events, not the token's, and are not indexed here.
-- **A Safe that never executes is never registered.** Registration is triggered by the Safe's own execution events (v1.3.0 and later). A Safe that only ever acts through modules would need a different trigger.
+- **Spam tokens are not filtered.** Any contract can emit `Approval` with a Safe as owner, and it will appear as an allowance. A production API needs a token allowlist.
+- **Unlimited allowances are never re-read.** A few older tokens do decrement them, so the amount can drift slightly while still showing as unlimited.
+- **Removing a Safe from the API does not stop tracking it** until the indexer is re-synced.
+- **If the Safe list API is down at startup, the indexer stops.** Later failures keep the last known list and log a warning.

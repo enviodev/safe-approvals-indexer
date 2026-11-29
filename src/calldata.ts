@@ -1,4 +1,4 @@
-import { decodeFunctionData, getAddress, parseAbi, size, slice, type Hex } from "viem";
+import { decodeFunctionData, parseAbi, size, slice, type Hex } from "viem";
 
 const SAFE_ABI = parseAbi([
   "function execTransaction(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, bytes signatures)",
@@ -31,7 +31,7 @@ function unpackMultiSend(packed: Hex): InnerCall[] {
   const total = size(packed);
   let offset = 0;
   while (offset + 85 <= total) {
-    const to = getAddress(slice(packed, offset + 1, offset + 21));
+    const to = slice(packed, offset + 1, offset + 21);
     const length = Number(BigInt(slice(packed, offset + 53, offset + 85)));
     const end = offset + 85 + length;
     if (end > total) break;
@@ -61,7 +61,7 @@ export function decodeApprovalCalls(input: Hex): ApprovalCall[] {
       if (!APPROVAL_SELECTORS.has(call.data.slice(0, 10))) continue;
       try {
         const { functionName, args } = decodeFunctionData({ abi: ERC20_ABI, data: call.data });
-        found.push({ token: getAddress(call.to), spender: args[0], method: functionName, value: args[1] });
+        found.push({ token: call.to.toLowerCase(), spender: args[0].toLowerCase(), method: functionName, value: args[1] });
       } catch {
         // Selector matched but the arguments didn't decode: not an approval.
       }

@@ -1,8 +1,8 @@
 import { indexer, type Allowance, type EvmOnEventContext } from "envio";
-import { getAddress, type Hex } from "viem";
+import type { Hex } from "viem";
 import { decodeApprovalCalls } from "../calldata.js";
-import { getAllowance, getApprovalHistory } from "../effects.js";
-import { isTracked } from "../registry.js";
+import { getAllowance, getApprovalHistory, getSafeList } from "../effects.js";
+import { markRegistered, registrationBlock, trackedSafes } from "../registry.js";
 import { SAFES } from "../safes.js";
 
 // Tokens treat a huge allowance as "infinite" and never draw it down, so
@@ -12,18 +12,22 @@ const isOpen = (amount: bigint) => amount > 0n && amount < UNLIMITED;
 
 type Context = EvmOnEventContext;
 type Pair = { safe: string; token: string; spender: string };
+type Block = { number: number; hash: string };
 
 const allowanceId = (p: Pair) => `${p.safe}-${p.token}-${p.spender}`;
 const safeTokenId = (safe: string, token: string) => `${safe}-${token}`;
+const lower = (address: string) => address.toLowerCase();
+
+const newSafe = (id: string) => ({
+  id,
+  transactionCount: 0,
+  approvalEventCount: 0,
+  snapshotBlock: undefined,
+  snapshotPairCount: 0,
+});
 
 async function bumpSafe(context: Context, safe: string, field: "transactionCount" | "approvalEventCount") {
-  const row = await context.Safe.getOrCreate({
-    id: safe,
-    transactionCount: 0,
-    approvalEventCount: 0,
-    snapshotBlock: undefined,
-    snapshotPairCount: 0,
-  });
+  const row = await context.Safe.getOrCreate(newSafe(safe));
   context.Safe.set({ ...row, [field]: row[field] + 1 });
 }
 
@@ -41,32 +45,37 @@ async function trackOpenSpenders(context: Context, safe: string, token: string, 
   }
 }
 
-/**
- * Read the given spenders' allowances at the end of `blockNumber` and store
- * them. Returns nothing for tokens with no working allowance().
- */
+/** Read the given spenders' allowances at the end of `block` and store them. */
 async function syncFromChain(
   context: Context,
   safe: string,
   token: string,
   spenders: readonly string[],
-  blockNumber: number,
+  block: Block,
   // Set by the history backfill: the last Approval value per spender.
   lastEventAmounts?: Map<string, bigint>,
 ) {
   // Fired together so the RPC client can fold them into one multicall. In the
   // preload pass this is what warms the effect cache for the whole batch.
   const amounts = await Promise.all(
-    spenders.map((spender) => context.effect(getAllowance, { token, owner: safe, spender, blockNumber })),
+    spenders.map((spender) =>
+      context.effect(getAllowance, { token, owner: safe, spender, blockNumber: block.number, blockHash: block.hash }),
+    ),
   );
 
   const changes = new Map<string, bigint>();
   await Promise.all(
     spenders.map(async (spender, i) => {
       const amount = amounts[i];
-      if (amount === null || amount === undefined) return;
+      if (amount === undefined) return;
       const id = allowanceId({ safe, token, spender });
       const existing = await context.Allowance.get(id);
+      if (amount === null) {
+        // The token gave no usable answer. Keep the old amount but say so,
+        // and leave the spender open so the next transfer tries again.
+        if (existing && !existing.lastReadFailed) context.Allowance.set({ ...existing, lastReadFailed: true });
+        return;
+      }
       const backfilled = lastEventAmounts?.get(spender);
       // Nothing on chain, nothing indexed and no Approval log: an NFT approve
       // or a failed call.
@@ -86,7 +95,8 @@ async function syncFromChain(
         correctedByRpc:
           (existing?.correctedByRpc ?? false) || (existing ?? { amount: backfilled ?? amount }).amount !== amount,
         rpcReadCount: (existing?.rpcReadCount ?? 0) + 1,
-        updatedAtBlock: blockNumber,
+        lastReadFailed: false,
+        updatedAtBlock: block.number,
       };
       context.Allowance.set(row);
     }),
@@ -94,25 +104,33 @@ async function syncFromChain(
   await trackOpenSpenders(context, safe, token, changes);
 }
 
-// 1. Registration. Every Safe on the chain emits ExecutionSuccess or
-// ExecutionFailure when it executes; this runs on all of them (wildcard) and
-// registers the ones the Safe list API names. A Safe added to the API while
-// the indexer is running is picked up at its next execution, and everything
-// in that block is indexed, including the events of that same transaction.
+// 1. Registration. Some Safe on the chain executes every few seconds, and
+// each one emits ExecutionSuccess or ExecutionFailure. That stream is the
+// heartbeat: on every beat, any Safe the list API names that isn't registered
+// yet is registered. So a Safe added to the API is tracked within a block or
+// two, whether or not it is active itself.
 const EXECUTION_EVENTS = ["ExecutionSuccess", "ExecutionSuccessV141", "ExecutionFailure", "ExecutionFailureV141"] as const;
 
 for (const event of EXECUTION_EVENTS) {
   indexer.contractRegister({ contract: "TrackedSafe", event, wildcard: true }, async ({ event, context }) => {
-    if (await isTracked(event.srcAddress, (message) => context.log.warn(message))) {
-      context.chain.TrackedSafe.add(event.srcAddress);
+    const chainId = context.chain.id;
+    for (const safe of await trackedSafes((message) => context.log.warn(message))) {
+      // Re-adding a registered address is a no-op, and doing it on every beat
+      // means a registration undone by a reorg is simply made again.
+      context.chain.TrackedSafe.add(safe as `0x${string}`);
+      if (registrationBlock(chainId, safe) === undefined) markRegistered(chainId, safe, event.block.number);
     }
   });
 }
 
+// Safes whose snapshot is old enough that no reorg can undo it. Saves a
+// database read per tracked Safe on every heartbeat.
+const settledSnapshots = new Set<string>();
 const preloadedSnapshots = new Set<string>();
+const REORG_SAFE_DEPTH = 200;
 
 /**
- * Backfill, once per Safe, the first time it is seen executing.
+ * Backfill, once per Safe, as soon as it is registered.
  *
  * HyperSync returns every (token, spender) the Safe has ever approved, however
  * long ago. Each pair is then read from the chain once, at this block. From
@@ -120,17 +138,22 @@ const preloadedSnapshots = new Set<string>();
  * transfers never need replaying. Not found: approvals on tokens that emit no
  * Approval log.
  */
-async function snapshotApprovals(context: Context, safe: string, blockNumber: number) {
+async function snapshotApprovals(context: Context, safe: string, block: Block) {
+  const settledKey = `${context.chain.id}-${safe}`;
+  if (settledSnapshots.has(settledKey)) return;
   const row = await context.Safe.get(safe);
-  if (row?.snapshotBlock !== undefined) return;
-  // The preload pass runs a whole batch in parallel before any Safe row is
-  // written, so every execution of a new Safe in the batch would start its own
-  // backfill. Warm the cache for the first one only.
-  if (context.isPreload) {
-    if (preloadedSnapshots.has(safe)) return;
-    preloadedSnapshots.add(safe);
+  if (row?.snapshotBlock !== undefined) {
+    if (!context.isPreload && block.number - row.snapshotBlock > REORG_SAFE_DEPTH) settledSnapshots.add(settledKey);
+    return;
   }
-  const pairs = await context.effect(getApprovalHistory, { owner: safe, toBlock: blockNumber });
+  // The preload pass runs a whole batch in parallel before any Safe row is
+  // written, so every heartbeat in the batch would start its own backfill.
+  // Warm the cache for the first one only.
+  if (context.isPreload) {
+    if (preloadedSnapshots.has(settledKey)) return;
+    preloadedSnapshots.add(settledKey);
+  }
+  const pairs = await context.effect(getApprovalHistory, { owner: safe, toBlock: block.number });
 
   const byToken = new Map<string, Map<string, bigint>>();
   for (const pair of pairs) {
@@ -138,13 +161,9 @@ async function snapshotApprovals(context: Context, safe: string, blockNumber: nu
     byToken.set(pair.token, spenders.set(pair.spender, pair.lastEventAmount));
   }
   await Promise.all(
-    [...byToken].map(([token, spenders]) => syncFromChain(context, safe, token, [...spenders.keys()], blockNumber, spenders)),
+    [...byToken].map(([token, spenders]) => syncFromChain(context, safe, token, [...spenders.keys()], block, spenders)),
   );
-  context.Safe.set({
-    ...(row ?? { id: safe, transactionCount: 0, approvalEventCount: 0 }),
-    snapshotBlock: blockNumber,
-    snapshotPairCount: pairs.length,
-  });
+  context.Safe.set({ ...(row ?? newSafe(safe)), snapshotBlock: block.number, snapshotPairCount: pairs.length });
 }
 
 type SafeTx = {
@@ -154,7 +173,7 @@ type SafeTx = {
   input: Hex;
   reverted: boolean;
   executionFailed: boolean;
-  blockNumber: number;
+  block: Block;
   timestamp: number;
 };
 
@@ -173,7 +192,7 @@ async function recordSafeTransaction(context: Context, tx: SafeTx, decodable: bo
     selector: tx.input.slice(0, 10),
     reverted: tx.reverted,
     executionFailed: tx.executionFailed,
-    blockNumber: tx.blockNumber,
+    blockNumber: tx.block.number,
     timestamp: tx.timestamp,
     approvalCallCount: calls.length,
   });
@@ -191,36 +210,49 @@ async function recordSafeTransaction(context: Context, tx: SafeTx, decodable: bo
     spendersByToken.set(call.token, spenders.add(call.spender));
   }
   for (const [token, spenders] of spendersByToken) {
-    await syncFromChain(context, tx.safe, token, [...spenders], tx.blockNumber);
+    await syncFromChain(context, tx.safe, token, [...spenders], tx.block);
   }
 }
 
-// 2. Executions of tracked Safes. Not wildcard, so only registered Safes.
+// 2. The same heartbeat, as a handler. It snapshots any registered Safe that
+// has no snapshot yet, then records the execution if it belongs to a tracked
+// Safe. Executions of every other Safe on the chain end here.
 for (const event of EXECUTION_EVENTS) {
   indexer.onEvent(
     {
       contract: "TrackedSafe",
       event,
-      fields: { transaction: ["hash", "from", "to", "input"], block: ["timestamp"] },
+      wildcard: true,
+      fields: { transaction: ["hash", "from", "to", "input"], block: ["timestamp", "hash"] },
     },
     async ({ event: log, context }) => {
+      const block = { number: log.block.number, hash: log.block.hash };
+      const safes = await context.effect(getSafeList, block.number);
+      await Promise.all(
+        safes
+          // Not before the block its events start arriving from.
+          .filter((safe) => (registrationBlock(context.chain.id, safe) ?? 0) <= block.number)
+          .map((safe) => snapshotApprovals(context, safe, block)),
+      );
+
+      const safe = lower(log.srcAddress);
+      if (!safes.includes(safe)) return;
       const { transaction } = log;
-      await snapshotApprovals(context, log.srcAddress, log.block.number);
       await recordSafeTransaction(
         context,
         {
           hash: transaction.hash,
-          safe: log.srcAddress,
-          executor: transaction.from ? getAddress(transaction.from) : "",
+          safe,
+          executor: transaction.from ? lower(transaction.from) : "",
           input: transaction.input,
           reverted: false,
           executionFailed: event.startsWith("ExecutionFailure"),
-          blockNumber: log.block.number,
+          block,
           timestamp: log.block.timestamp,
         },
         // The calldata is this Safe's own execTransaction only when the
         // transaction was sent straight to it, not via a relayer or module.
-        transaction.to !== undefined && getAddress(transaction.to) === log.srcAddress,
+        transaction.to !== undefined && lower(transaction.to) === safe,
       );
     },
   );
@@ -233,7 +265,7 @@ indexer.onTransaction(
   {
     name: "RevertedSafeTransactions",
     where: () => ({ transaction: { to: SAFES, status: [0] } }),
-    fields: { transaction: ["hash", "from", "to", "input"], block: ["timestamp"] },
+    fields: { transaction: ["hash", "from", "to", "input"], block: ["timestamp", "hash"] },
   },
   async ({ transaction, context }) => {
     if (!transaction.to) return;
@@ -241,12 +273,12 @@ indexer.onTransaction(
       context,
       {
         hash: transaction.hash,
-        safe: getAddress(transaction.to),
-        executor: transaction.from ? getAddress(transaction.from) : "",
+        safe: lower(transaction.to),
+        executor: transaction.from ? lower(transaction.from) : "",
         input: transaction.input,
         reverted: true,
         executionFailed: false,
-        blockNumber: transaction.block.number,
+        block: { number: transaction.block.number, hash: transaction.block.hash },
         timestamp: transaction.block.timestamp,
       },
       true,
@@ -266,7 +298,7 @@ indexer.onEvent(
     where: ({ chain }) => ({ params: { owner: chain.TrackedSafe.addresses } }),
   },
   async ({ event, context }) => {
-    const pair = { safe: event.params.owner, token: event.srcAddress, spender: event.params.spender };
+    const pair = { safe: lower(event.params.owner), token: lower(event.srcAddress), spender: lower(event.params.spender) };
     const amount = event.params.value;
     const id = allowanceId(pair);
     const existing = await context.Allowance.get(id);
@@ -283,6 +315,7 @@ indexer.onEvent(
       lastApprovalEventAmount: amount,
       correctedByRpc: existing?.correctedByRpc ?? false,
       rpcReadCount: existing?.rpcReadCount ?? 0,
+      lastReadFailed: false,
       updatedAtBlock: event.block.number,
     });
     await trackOpenSpenders(context, pair.safe, pair.token, new Map([[pair.spender, amount]]));
@@ -290,25 +323,26 @@ indexer.onEvent(
   },
 );
 
-// 5. Transfers out of a tracked Safe: the only signal that an allowance may have been
-// spent. Most tokens emit no Approval on transferFrom, and the Transfer log
-// names the Safe as `from` but not the spender that moved the funds, so the
-// amount can't be subtracted from any one allowance. Instead, re-read the
-// allowances that could have changed: the open ones for this Safe and token.
-// A Safe with no finite allowance on the token costs zero RPC calls.
+// 5. Transfers out of a tracked Safe: the only signal that an allowance may
+// have been spent. Most tokens emit no Approval on transferFrom, and the
+// Transfer log names the Safe as `from` but not the spender that moved the
+// funds, so the amount can't be subtracted from any one allowance. Instead,
+// re-read the allowances that could have changed: the open ones for this Safe
+// and token. A Safe with no finite allowance on the token costs zero RPC calls.
 indexer.onEvent(
   {
     contract: "TrackedSafe",
     event: "Transfer",
     wildcard: true,
     where: ({ chain }) => ({ params: { from: chain.TrackedSafe.addresses } }),
+    fields: { block: ["hash"] },
   },
   async ({ event, context }) => {
     if (event.params.value === 0n) return;
-    const safe = event.params.from;
-    const token = event.srcAddress;
+    const safe = lower(event.params.from);
+    const token = lower(event.srcAddress);
     const tracked = await context.SafeToken.get(safeTokenId(safe, token));
     if (!tracked || tracked.openSpenders.length === 0) return;
-    await syncFromChain(context, safe, token, tracked.openSpenders, event.block.number);
+    await syncFromChain(context, safe, token, tracked.openSpenders, { number: event.block.number, hash: event.block.hash });
   },
 );

@@ -4,11 +4,12 @@ enum AllowanceSource {
 }
 
 type Safe {
-  id: ID! # Safe address
+  id: ID! # Safe address, lowercase
   transactionCount: Int! # executions, plus reverted transactions for the seed list
   approvalEventCount: Int!
   # Block at which the Safe's approval history was backfilled from HyperSync
-  # and each pair read once from the chain. Unset until its first execution.
+  # and each pair read once from the chain. Set within a block or two of the
+  # Safe being added to the list.
   snapshotBlock: Int
   snapshotPairCount: Int! # (token, spender) pairs found in that history
   allowances: [Allowance!]! @derivedFrom(field: "safe")
@@ -34,6 +35,8 @@ type Allowance {
   # True once an eth_call returned something other than the events implied.
   correctedByRpc: Boolean! @index
   rpcReadCount: Int!
+  # The last allowance() read got no usable answer, so `amount` may be stale.
+  lastReadFailed: Boolean! @index
   updatedAtBlock: Int!
 }
 

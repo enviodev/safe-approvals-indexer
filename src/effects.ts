@@ -1,6 +1,6 @@
 import { createEffect, S } from "envio";
-import { BaseError, createPublicClient, getAddress, http, parseAbi } from "viem";
-import { mainnet } from "viem/chains";
+import { trackedSafes } from "./registry.js";
+import { BaseError, createPublicClient, defineChain, http, parseAbi } from "viem";
 
 const ERC20_ABI = parseAbi(["function allowance(address owner, address spender) view returns (uint256)"]);
 
@@ -20,24 +20,35 @@ type AllowanceQuery = {
   owner: string;
   spender: string;
   blockNumber: number;
+  blockHash: string;
 };
 
-let client: ReturnType<typeof createPublicClient> | undefined;
+const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
+const clients = new Map<number, ReturnType<typeof createPublicClient>>();
 
-function getClient() {
-  if (client) return client;
-  const url = process.env.ENVIO_RPC_URL;
+/** ENVIO_RPC_URL_<chainId>, or ENVIO_RPC_URL for mainnet. */
+function getClient(chainId: number) {
+  const existing = clients.get(chainId);
+  if (existing) return existing;
+  const url = process.env[`ENVIO_RPC_URL_${chainId}`] ?? (chainId === 1 ? process.env.ENVIO_RPC_URL : undefined);
   if (!url) {
-    throw new Error("ENVIO_RPC_URL is not set. It must be an archive RPC that supports eth_call.");
+    throw new Error(`ENVIO_RPC_URL_${chainId} is not set. It must be an archive RPC that supports eth_call.`);
   }
-  client = createPublicClient({
-    chain: mainnet,
+  const client = createPublicClient({
+    chain: defineChain({
+      id: chainId,
+      name: `chain-${chainId}`,
+      nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+      rpcUrls: { default: { http: [url] } },
+      contracts: { multicall3: { address: MULTICALL3 } },
+    }),
     // Reads fired in the same tick for the same block are folded into one
     // Multicall3 eth_call, and separate eth_calls into one JSON-RPC batch.
     // Free RPC tiers often cap the batch size (dRPC: 3).
     batch: { multicall: { wait: 10 } },
     transport: http(url, { batch: { wait: 10, batchSize: Number(process.env.ENVIO_RPC_BATCH_SIZE ?? 100) } }),
   });
+  clients.set(chainId, client);
   return client;
 }
 
@@ -46,10 +57,10 @@ function getClient() {
  * approve selector, a self-destructed token): a permanent answer, safe to cache.
  * Transport failures throw instead, so they are never cached as "no allowance".
  */
-async function readAllowance(q: AllowanceQuery, warn: (message: string) => void): Promise<bigint | null> {
+async function readAllowance(chainId: number, q: AllowanceQuery, warn: (message: string) => void): Promise<bigint | null> {
   for (let attempt = 0; ; attempt++) {
     try {
-      return await getClient().readContract({
+      return await getClient(chainId).readContract({
         address: q.token as `0x${string}`,
         abi: ERC20_ABI,
         functionName: "allowance",
@@ -82,10 +93,15 @@ const reader = (): Reader => (globalThis as { [FAKE_READER]?: Reader })[FAKE_REA
 /**
  * allowance(owner, spender) as of the END of `blockNumber`.
  *
- * The block number is part of the input, so the result is immutable and
- * cached for good: re-syncing the indexer replays from the cache without
- * touching the RPC. Identical inputs inside one batch are also deduplicated,
- * so five transfers of one token in one block cost one read per open spender.
+ * A result for a given block never changes, so it is cached for good:
+ * re-syncing the indexer replays from the cache without touching the RPC.
+ * The block hash is part of the input, so a block replaced by a reorg is a
+ * cache miss and is read again. Identical inputs inside one batch are
+ * deduplicated: five transfers of one token in one block cost one read per
+ * open spender.
+ *
+ * null means the token gave no usable answer. That is never cached, so the
+ * next signal for the pair tries again.
  */
 export const getAllowance = createEffect(
   {
@@ -95,16 +111,21 @@ export const getAllowance = createEffect(
       owner: S.string,
       spender: S.string,
       blockNumber: S.number,
+      blockHash: S.string,
     },
     output: S.union([S.bigint, null]),
     cache: true,
     rateLimit: { calls: 50, per: "second" },
   },
-  async ({ input, context }) => reader()(input, (message) => context.log.warn(message)),
+  async ({ input, context }) => {
+    const amount = await reader()(context.chain.id, input, (message) => context.log.warn(message));
+    if (amount === null) context.cache = false;
+    return amount;
+  },
 );
 
 const APPROVAL_TOPIC = "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
-const hypersyncUrl = process.env.ENVIO_HYPERSYNC_URL ?? "https://1.hypersync.xyz";
+const hypersyncUrl = (chainId: number) => process.env[`ENVIO_HYPERSYNC_URL_${chainId}`] ?? `https://${chainId}.hypersync.xyz`;
 
 type HistoryQuery = { owner: string; toBlock: number };
 type ApprovedPair = { token: string; spender: string; lastEventAmount: bigint };
@@ -115,14 +136,14 @@ type ApprovedPair = { token: string; spender: string; lastEventAmount: bigint };
  * HyperSync query filtered server side on topic1 = owner: no RPC, and no need
  * for the indexer itself to have started before those approvals happened.
  */
-async function readApprovalHistory(q: HistoryQuery, warn: (message: string) => void): Promise<ApprovedPair[]> {
+async function readApprovalHistory(chainId: number, q: HistoryQuery, warn: (message: string) => void): Promise<ApprovedPair[]> {
   const owner = `0x${"0".repeat(24)}${q.owner.slice(2).toLowerCase()}`;
   const pairs = new Map<string, ApprovedPair>();
   let fromBlock = 0;
   for (let attempt = 0; fromBlock <= q.toBlock; ) {
     let page: { next_block: number; data: { logs?: { address: string; topic2: string; topic3?: string; data: string }[] }[] };
     try {
-      const response = await fetch(`${hypersyncUrl}/query`, {
+      const response = await fetch(`${hypersyncUrl(chainId)}/query`, {
         method: "POST",
         headers: { "content-type": "application/json", authorization: `Bearer ${process.env.ENVIO_API_TOKEN}` },
         body: JSON.stringify({
@@ -147,8 +168,8 @@ async function readApprovalHistory(q: HistoryQuery, warn: (message: string) => v
       for (const log of batch.logs ?? []) {
         // Four topics is ERC-721's Approval(owner, approved, tokenId).
         if (log.topic3 || !log.topic2 || log.data.length < 66) continue;
-        const token = getAddress(log.address);
-        const spender = getAddress(`0x${log.topic2.slice(26)}`);
+        const token = log.address.toLowerCase();
+        const spender = `0x${log.topic2.slice(26)}`.toLowerCase();
         pairs.set(`${token}-${spender}`, { token, spender, lastEventAmount: BigInt(log.data.slice(0, 66)) });
       }
     }
@@ -170,7 +191,18 @@ export const getApprovalHistory = createEffect(
     input: { owner: S.string, toBlock: S.number },
     output: S.array(S.schema({ token: S.string, spender: S.string, lastEventAmount: S.bigint })),
     cache: true,
-    rateLimit: { calls: 5, per: "second" },
+    // Every listed Safe is snapshotted on the first heartbeat, so this is the
+    // startup burst: the whole list in a second or two.
+    rateLimit: { calls: 100, per: "second" },
   },
-  async ({ input, context }) => historyReader()(input, (message) => context.log.warn(message)),
+  async ({ input, context }) => historyReader()(context.chain.id, input, (message) => context.log.warn(message)),
+);
+
+/**
+ * The tracked Safe list, as a handler sees it. Not cached by the framework:
+ * src/registry.ts keeps its own short-lived copy so additions show up.
+ */
+export const getSafeList = createEffect(
+  { name: "getSafeList", input: S.number, output: S.array(S.string), cache: false, rateLimit: false },
+  async ({ context }) => [...(await trackedSafes((message) => context.log.warn(message)))],
 );

@@ -7,6 +7,8 @@ description: >-
 # doesn't collide on ids.
 disable_default_cross_chain: true
 strict_hex_type: true
+# Lowercase addresses everywhere, so API consumers never need a checksum.
+address_format: lowercase
 contracts:
   # Addresses of this contract are the tracked Safes. None are listed here:
   # they are registered at runtime from the Safe list API (src/registry.ts).
