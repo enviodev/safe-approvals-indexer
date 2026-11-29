@@ -1,0 +1,24 @@
+{
+  "name": "safe-approvals-indexer",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "codegen": "envio codegen",
+    "dev": "envio dev",
+    "start": "envio start",
+    "test": "vitest run --test-timeout=20000",
+    "safes-api": "node scripts/safes-api.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "24.12.2",
+    "typescript": "6.0.3",
+    "vitest": "4.1.12"
+  },
+  "dependencies": {
+    "envio": "3.19.0",
+    "viem": "^2.58.7"
+  },
+  "engines": {
+    "node": ">=22.15.0"
+  }
+}

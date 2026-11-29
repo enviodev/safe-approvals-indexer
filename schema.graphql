@@ -1,0 +1,74 @@
+enum AllowanceSource {
+  APPROVAL_EVENT # taken from an Approval log, no RPC call
+  ETH_CALL # read from the token with allowance(owner, spender)
+}
+
+type Safe {
+  id: ID! # Safe address
+  transactionCount: Int! # executions, plus reverted transactions for the seed list
+  approvalEventCount: Int!
+  # Block at which the Safe's approval history was backfilled from HyperSync
+  # and each pair read once from the chain. Unset until its first execution.
+  snapshotBlock: Int
+  snapshotPairCount: Int! # (token, spender) pairs found in that history
+  allowances: [Allowance!]! @derivedFrom(field: "safe")
+  transactions: [SafeTransaction!]! @derivedFrom(field: "safe")
+}
+
+# One row per (safe, token, spender) the Safe has ever approved.
+type Allowance {
+  id: ID! # safe-token-spender
+  safe: Safe!
+  token: String! @index
+  spender: String! @index
+  hasApproved: Boolean!
+  # Best known allowance: the last Approval value, corrected by eth_call
+  # whenever the Safe's balance of the token moved.
+  amount: BigInt!
+  # >= 2^255. Not re-read on transfers: tokens don't draw these down.
+  isUnlimited: Boolean!
+  amountSource: AllowanceSource!
+  # What an events-only indexer would report. Unset when the approval was
+  # only ever seen in calldata.
+  lastApprovalEventAmount: BigInt
+  # True once an eth_call returned something other than the events implied.
+  correctedByRpc: Boolean! @index
+  rpcReadCount: Int!
+  updatedAtBlock: Int!
+}
+
+# Bookkeeping that keeps the RPC bill down: the spenders of one token that
+# still hold a finite, non-zero allowance from one Safe. A Transfer out of the
+# Safe re-reads exactly these and nothing else.
+type SafeToken {
+  id: ID! # safe-token
+  openSpenders: [String!]!
+}
+
+# A transaction that executed on a tracked Safe (from its ExecutionSuccess /
+# ExecutionFailure event), or one sent to a seed Safe that reverted outright
+# (from indexer.onTransaction).
+type SafeTransaction {
+  id: ID! # transaction hash
+  safe: Safe!
+  executor: String! # EOA or relayer that submitted it
+  selector: String!
+  reverted: Boolean! # the whole transaction reverted
+  executionFailed: Boolean! # mined, but the Safe's inner call failed
+  blockNumber: Int!
+  timestamp: Int!
+  approvalCallCount: Int! @index
+  approvalCalls: [ApprovalCall!]! @derivedFrom(field: "transaction")
+}
+
+# An approve / increaseAllowance / decreaseAllowance found in the Safe
+# transaction's calldata (directly or inside a MultiSend batch).
+type ApprovalCall {
+  id: ID! # txHash-position
+  transaction: SafeTransaction!
+  safe: Safe!
+  token: String! @index
+  spender: String! @index
+  method: String!
+  value: BigInt!
+}

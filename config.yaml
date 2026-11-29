@@ -1,0 +1,34 @@
+# yaml-language-server: $schema=./node_modules/envio/evm.schema.json
+name: safe-approvals-indexer
+description: >-
+  ERC-20 allowances granted by a fixed set of 100 Safes, kept correct with
+  targeted eth_calls instead of trusting Approval events alone.
+# Entities and effect caches are per-chain, so adding a second chain later
+# doesn't collide on ids.
+disable_default_cross_chain: true
+strict_hex_type: true
+contracts:
+  # Addresses of this contract are the tracked Safes. None are listed here:
+  # they are registered at runtime from the Safe list API (src/registry.ts).
+  - name: TrackedSafe
+    events:
+      # Emitted by tokens, not by the Safe. The handlers register these as
+      # wildcard and filter the indexed owner/from on the tracked Safes.
+      - event: "Approval(address indexed owner, address indexed spender, uint256 value)"
+      - event: "Transfer(address indexed from, address indexed to, uint256 value)"
+      # Emitted by the Safe itself. v1.4.1 indexed txHash, which makes it a
+      # different log shape from v1.3.0, so each gets its own name.
+      - event: "ExecutionSuccess(bytes32 txHash, uint256 payment)"
+      - event: "ExecutionSuccess(bytes32 indexed txHash, uint256 payment)"
+        name: ExecutionSuccessV141
+      - event: "ExecutionFailure(bytes32 txHash, uint256 payment)"
+      - event: "ExecutionFailure(bytes32 indexed txHash, uint256 payment)"
+        name: ExecutionFailureV141
+chains:
+  - id: 1 # Ethereum Mainnet
+    # About three days of blocks, so a first sync takes minutes. This does
+    # not limit history: each Safe's past approvals are backfilled from
+    # HyperSync the first time it executes after this block (see README).
+    start_block: 26500000
+    contracts:
+      - name: TrackedSafe
